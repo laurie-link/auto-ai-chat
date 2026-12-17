@@ -13,18 +13,15 @@ import {
   parseBrandReportCsvToResults,
 } from "../lib/brand-report-csv.js";
 import * as XLSX from "../vendor/xlsx.mjs";
-import { DIFY_DEFAULTS, migrateBundledDifyApiKey } from "../lib/dify-settings.js";
+import { DIFY_DEFAULTS } from "../lib/dify-settings.js";
 
 const GEMINI_ORIGIN = "https://gemini.google.com";
 const GEMINI_CS_FILE = "content/gemini.js";
 
 const CHATGPT_CS_FILE = "content/chatgpt.js";
 
-const CHATGPT_TAB_URL_PATTERNS = [
-  "https://chatgpt.com/*",
-  "https://*.chatgpt.com/*",
-  "https://chat.openai.com/*",
-];
+const CHATGPT_HOME = "https://chatgpt.com/";
+const CHATGPT_HOSTS = new Set(["chatgpt.com", "www.chatgpt.com", "chat.openai.com"]);
 
 const PERPLEXITY_CS_FILE = "content/perplexity.js";
 const PERPLEXITY_HOME = "https://www.perplexity.ai/";
@@ -39,6 +36,8 @@ const PAGE_KEEPALIVE_FILE = "content/page-keepalive.js";
 
 /** @type {number | null} */
 let collectionTabId = null;
+/** Preserve the original Chrome setting for every tab touched by this run. */
+const originalDiscardable = new Map();
 
 /** @param {string} csFile */
 function injectContentScriptFiles(csFile) {
@@ -80,7 +79,7 @@ let multiRunActive = false;
 
 const MULTI_PLATFORM_STEPS = [
   { id: "gemini", label: "Gemini", run: (q) => runGeminiQueue(q) },
-  { id: "chatgpt", label: "ChatGPT", run: (q) => runChatGPTQueue(q) },
+  { id: "chatgpt", label: "ChatGPT", run: (q, windowId) => runChatGPTQueue(q, windowId) },
   { id: "perplexity", label: "Perplexity", run: (q) => runPerplexityQueue(q) },
 ];
 
@@ -127,8 +126,13 @@ async function injectPageKeepalive(tabId) {
  * @param {number} tabId
  */
 async function keepCollectionTabAlive(tabId) {
+  if (collectionTabId != null && collectionTabId !== tabId) await releaseCollectionTab();
   collectionTabId = tabId;
   try {
+    if (!originalDiscardable.has(tabId)) {
+      const original = await chrome.tabs.get(tabId);
+      if (typeof original.autoDiscardable === "boolean") originalDiscardable.set(tabId, original.autoDiscardable);
+    }
     await chrome.tabs.update(tabId, { autoDiscardable: false });
   } catch (_) {
     /* ignore */
@@ -139,12 +143,14 @@ async function keepCollectionTabAlive(tabId) {
 /** 采集结束，恢复标签可被自动丢弃 */
 async function releaseCollectionTab(tabId) {
   const id = tabId ?? collectionTabId;
-  collectionTabId = null;
-  if (id == null) return;
+  if (id === collectionTabId) collectionTabId = null;
+  const original = originalDiscardable.get(id);
+  originalDiscardable.delete(id);
+  if (id == null || typeof original !== "boolean") return;
   try {
-    await chrome.tabs.update(id, { autoDiscardable: true });
+    await chrome.tabs.update(id, { autoDiscardable: original });
   } catch (_) {
-    /* ignore */
+    /* The tab may have been closed. */
   }
 }
 
@@ -220,7 +226,7 @@ async function reloadTabAndReinject(tabId, csFile, opts = {}) {
  * @param {number} tabId
  * @param {object} message
  * @param {string} csFile
- * @param {{ maxAttempts?: number, injectAllFrames?: boolean, mainFrameOnly?: boolean, onBeforeRetry?: (tabId: number, attempt: number) => Promise<void> }} [opts]
+ * @param {{ maxAttempts?: number, injectAllFrames?: boolean, mainFrameOnly?: boolean, onBeforeRetry?: (tabId: number, attempt: number) => Promise<void>, onRetryProgress?: (attempt: number, maxAttempts: number, error?: string) => Promise<void>, isAborted?: () => boolean, shouldRetry?: (res: object|undefined) => boolean, shouldRetryTransient?: (res: object|undefined) => boolean }} [opts]
  */
 async function sendQuestionWithPageRetry(tabId, message, csFile, opts = {}) {
   const maxAttempts = opts.maxAttempts ?? 3;
@@ -230,6 +236,7 @@ async function sendQuestionWithPageRetry(tabId, message, csFile, opts = {}) {
   });
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (opts.isAborted?.()) return { ok: false, error: "采集已停止" };
     if (attempt > 1) {
       await trace("warn", "background", `刷新页面重试 ${attempt}/${maxAttempts}`, {
         error: lastRes?.error,
@@ -244,9 +251,13 @@ async function sendQuestionWithPageRetry(tabId, message, csFile, opts = {}) {
       }
     }
 
+    if (opts.isAborted?.()) return { ok: false, error: "采集已停止" };
     lastRes = await sendToTabWithRetry(tabId, message, csFile, opts);
     if (lastRes?.ok) return lastRes;
-    if (!isRetryableCollectionError(lastRes?.error) || attempt >= maxAttempts) break;
+    const retryable = opts.shouldRetry
+      ? opts.shouldRetry(lastRes)
+      : isRetryableCollectionError(lastRes?.error);
+    if (!retryable || attempt >= maxAttempts) break;
   }
   return lastRes;
 }
@@ -654,6 +665,10 @@ async function getJobState() {
 async function stopCurrentJob() {
   if (collectionInProgress) {
     collectionAbortRequested = true;
+    if (difyJsonJobBusy) difyAbortRequested = true;
+    if (collectionTabId != null) {
+      chrome.tabs.sendMessage(collectionTabId, { type: "AI_AUTOCHAT_CANCEL_QUESTION" }).catch(() => {});
+    }
     return { ok: true, message: "正在停止采集…" };
   }
 
@@ -693,16 +708,12 @@ function initSidePanel() {
 }
 
 initSidePanel();
-chrome.runtime.onInstalled.addListener(() => {
-  void initSidePanel();
-  void migrateBundledDifyApiKey();
-});
+chrome.runtime.onInstalled.addListener(initSidePanel);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name !== DIFY_RESUME_ALARM) return;
   void resumePendingDifyJobIfNeeded();
 });
 
-void migrateBundledDifyApiKey();
 // 冷启动：先清理陈旧状态，再看有没有没跑完的 Dify 待办要救回来
 void reconcileStaleJobStateOnStartup()
   .then(() => resumePendingDifyJobIfNeeded())
@@ -912,6 +923,7 @@ async function runGeminiQueue(questions) {
       },
       GEMINI_CS_FILE,
       {
+        isAborted: () => collectionAbortRequested,
         onRetryProgress: async (attempt, max) => {
           await updateRunProgress({
             message: `Gemini · 第 ${i + 1}/${filtered.length} 题超时，刷新重试 (${attempt}/${max})…`,
@@ -919,6 +931,9 @@ async function runGeminiQueue(questions) {
         },
       }
     );
+
+    const afterQuestion = await abortCollectionIfRequested(results, "gemini", "Gemini", filtered.length);
+    if (afterQuestion) return afterQuestion;
 
     if (!res?.ok) {
       return handlePartialCollectionFailure({
@@ -984,7 +999,7 @@ async function runGeminiQueue(questions) {
  * @param {string[]} questions
  * @returns {Promise<{ ok: boolean, results?: object[], error?: string }>}
  */
-async function runChatGPTQueue(questions) {
+async function runChatGPTQueue(questions, windowId) {
   const filtered = questions.map((q) => String(q).trim()).filter(Boolean);
   if (filtered.length === 0) {
     await trace("warn", "background", "runChatGPTQueue", "没有有效问题");
@@ -1007,7 +1022,7 @@ async function runChatGPTQueue(questions) {
 
   let tab;
   try {
-    tab = await ensureChatGPTTab();
+    tab = await ensureChatGPTTab(windowId);
   } catch (e) {
     await trace("error", "background", "ensureChatGPTTab 失败", String(e));
     await recordRunError({ phase: "ensureChatGPTTab", error: String(e) });
@@ -1024,10 +1039,10 @@ async function runChatGPTQueue(questions) {
 
   try {
     await chrome.scripting.executeScript({
-      target: { tabId: tab.id, allFrames: true },
+      target: { tabId: tab.id, frameIds: [0] },
       files: injectContentScriptFiles(CHATGPT_CS_FILE),
     });
-    await trace("info", "background", "预注入 ChatGPT 内容脚本 all_frames", { tabId: tab.id });
+    await trace("info", "background", "预注入 ChatGPT 主页面内容脚本", { tabId: tab.id });
     await sleep(250);
   } catch (e) {
     await trace("warn", "background", "ChatGPT 预注入跳过或失败", String(e));
@@ -1064,6 +1079,15 @@ async function runChatGPTQueue(questions) {
       },
       CHATGPT_CS_FILE,
       {
+        mainFrameOnly: true,
+        injectAllFrames: false,
+        isAborted: () => collectionAbortRequested,
+        // A closed channel may have lost the reply after clicking send.
+        // Retry only failures known to precede submission.
+        shouldRetryTransient: isNoReceiver,
+        shouldRetry: (result) => isNoReceiver(result) ||
+          ["CHATGPT_NEW_CHAT_TIMEOUT", "CHATGPT_COMPOSER_TIMEOUT", "CHATGPT_PAGE_TIMEOUT"]
+            .includes(result?.errorCode),
         onRetryProgress: async (attempt, max) => {
           await updateRunProgress({
             message: `ChatGPT · 第 ${i + 1}/${filtered.length} 题超时，刷新重试 (${attempt}/${max})…`,
@@ -1071,6 +1095,9 @@ async function runChatGPTQueue(questions) {
         },
       }
     );
+
+    const afterQuestion = await abortCollectionIfRequested(results, "chatgpt", "ChatGPT", filtered.length);
+    if (afterQuestion) return afterQuestion;
 
     if (!res?.ok) {
       return handlePartialCollectionFailure({
@@ -1212,6 +1239,7 @@ async function runPerplexityQueue(questions) {
       },
       PERPLEXITY_CS_FILE,
       {
+        isAborted: () => collectionAbortRequested,
         onRetryProgress: async (attempt, max) => {
           await updateRunProgress({
             message: `Perplexity · 第 ${i + 1}/${filtered.length} 题超时，刷新重试 (${attempt}/${max})…`,
@@ -1219,6 +1247,9 @@ async function runPerplexityQueue(questions) {
         },
       }
     );
+
+    const afterQuestion = await abortCollectionIfRequested(results, "perplexity", "Perplexity", filtered.length);
+    if (afterQuestion) return afterQuestion;
 
     if (!res?.ok) {
       return handlePartialCollectionFailure({
@@ -1295,8 +1326,15 @@ async function waitForDifyJobIdle(maxMs = 7200000) {
       return { ok: false, cancelled: true };
     }
     if (!difyJsonJobBusy) {
-      const data = await chrome.storage.local.get(["difyWorkflowRunInProgress"]);
-      if (!data.difyWorkflowRunInProgress) return { ok: true };
+      const data = await chrome.storage.local.get(["difyWorkflowRunInProgress", "lastDifyRun"]);
+      if (!data.difyWorkflowRunInProgress) {
+        if (data.lastDifyRun?.cancelled) return { ok: false, cancelled: true };
+        if (data.lastDifyRun?.ok) return { ok: true };
+        return {
+          ok: false,
+          error: data.lastDifyRun?.error || "Dify 未返回分析结果",
+        };
+      }
     }
     await sleep(800);
   }
@@ -1308,7 +1346,7 @@ async function waitForDifyJobIdle(maxMs = 7200000) {
  * @param {string[]} questions
  * @param {string[]} platformIds
  */
-async function runMultiPlatformQueue(questions, platformIds) {
+async function runMultiPlatformQueue(questions, platformIds, windowId) {
   const idSet = new Set(platformIds.map((p) => String(p).trim()).filter(Boolean));
   const plan = MULTI_PLATFORM_STEPS.filter((step) => idSet.has(step.id));
   if (plan.length === 0) {
@@ -1351,7 +1389,7 @@ async function runMultiPlatformQueue(questions, platformIds) {
         message: `多平台 (${i + 1}/${plan.length}) · 正在运行 ${step.label}…`,
       });
 
-      const result = await step.run(questions);
+      const result = await step.run(questions, windowId);
       summary.push({
         platform: step.id,
         label: step.label,
@@ -1590,17 +1628,30 @@ async function ensurePerplexityTab() {
   return chrome.tabs.get(created.id);
 }
 
-async function ensureChatGPTTab() {
-  for (const pattern of CHATGPT_TAB_URL_PATTERNS) {
-    const tabs = await chrome.tabs.query({ url: pattern });
-    if (tabs.length > 0 && tabs[0].id != null) {
-      const t = tabs[0];
-      await chrome.tabs.update(t.id, { active: true });
-      return chrome.tabs.get(t.id);
-    }
+function isChatGPTHomeUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && CHATGPT_HOSTS.has(parsed.hostname) && parsed.pathname === "/";
+  } catch (_) {
+    return false;
   }
-  const created = await chrome.tabs.create({ url: "https://chatgpt.com/", active: true });
-  if (created.id == null) throw new Error("无法创建标签页");
+}
+
+async function ensureChatGPTTab(windowId) {
+  // A side panel belongs to a window even after focus moves elsewhere. Use
+  // that window for both lookup and creation, not any later global focus.
+  const inWindow = Number.isInteger(windowId) && windowId >= 0;
+  const [current] = await chrome.tabs.query({
+    active: true, ...(inWindow ? { windowId } : { lastFocusedWindow: true }),
+  });
+  if (current?.id != null && isChatGPTHomeUrl(current.url) &&
+      (!current.pendingUrl || isChatGPTHomeUrl(current.pendingUrl))) {
+    return current;
+  }
+  const created = await chrome.tabs.create({
+    url: CHATGPT_HOME, active: true, ...(inWindow ? { windowId } : {}),
+  });
+  if (created.id == null) throw new Error("无法创建 ChatGPT 标签页");
   return chrome.tabs.get(created.id);
 }
 
@@ -1621,22 +1672,21 @@ async function ensureGeminiTab() {
 /**
  * @param {number} tabId
  */
-function waitTabComplete(tabId) {
-  return new Promise((resolve) => {
-    function listener(updatedTabId, info) {
-      if (updatedTabId === tabId && info.status === "complete") {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }
+async function waitTabComplete(tabId, timeoutMs = 30000) {
+  const start = Date.now();
+  do {
+    if (collectionAbortRequested) return;
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch (_) {
+      throw new Error("采集标签页已关闭，请重新开始");
     }
-    chrome.tabs.onUpdated.addListener(listener);
-    chrome.tabs.get(tabId).then((t) => {
-      if (t.status === "complete") {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }
-    });
-  });
+    if (tab.status === "complete" && !tab.pendingUrl) return;
+    if (Date.now() - start >= timeoutMs) break;
+    await sleep(200);
+  } while (true);
+  throw new Error("采集标签页加载超时，请检查页面后重试");
 }
 
 /**
@@ -1715,11 +1765,15 @@ function sendToTabFrame(tabId, frameId, message) {
 /**
  * @param {{ ok?: boolean, error?: string }|undefined} res
  */
+function isNoReceiver(res) {
+  const err = String(res?.error || "");
+  return err.includes("Receiving end does not exist") || err === "Could not establish connection.";
+}
+
 function isTransientSendError(res) {
   const err = String(res?.error || "");
   return (
-    err.includes("Receiving end does not exist") ||
-    err.includes("Could not establish connection") ||
+    isNoReceiver(res) ||
     err.includes("back/forward cache") ||
     err.includes("message channel is closed") ||
     err.includes("message channel closed") ||
@@ -1784,17 +1838,18 @@ async function sendToTabAnyFrame(tabId, message) {
  * @param {number} tabId
  * @param {object} message
  * @param {string} [csFile]
- * @param {{ mainFrameOnly?: boolean, injectAllFrames?: boolean }} [opts]
+ * @param {{ mainFrameOnly?: boolean, injectAllFrames?: boolean, shouldRetryTransient?: (res: object|undefined) => boolean, isAborted?: () => boolean }} [opts]
  */
 async function sendToTabWithRetry(tabId, message, csFile = GEMINI_CS_FILE, opts = {}) {
   const mainFrameOnly = opts.mainFrameOnly === true;
   const injectAllFrames = opts.injectAllFrames !== false;
   let didInject = false;
   for (let attempt = 0; attempt < 12; attempt++) {
+    if (opts.isAborted?.()) return { ok: false, error: "采集已停止" };
     const res = mainFrameOnly
       ? await sendToTabFrame(tabId, 0, message)
       : await sendToTabAnyFrame(tabId, message);
-    if (!isTransientSendError(res)) return res;
+    if (!(opts.shouldRetryTransient || isTransientSendError)(res)) return res;
 
     await trace("warn", "background", `sendMessage 重试 ${attempt + 1}/12`, String(res?.error));
 
@@ -1826,6 +1881,7 @@ async function sendToTabWithRetry(tabId, message, csFile = GEMINI_CS_FILE, opts 
     }
     await sleep(450);
   }
+  if (opts.isAborted?.()) return { ok: false, error: "采集已停止" };
   return mainFrameOnly ? sendToTabFrame(tabId, 0, message) : sendToTabAnyFrame(tabId, message);
 }
 
@@ -1889,6 +1945,7 @@ async function saveRunToStorage(results, site) {
       partial: false,
     },
     lastRunError: null,
+    lastDifyRun: null,
   });
   // Dify 可能耗时数分钟，不可阻塞 RUN_* 的 sendResponse（~30s 通道超时）
   void runDifyAnalysisInBackground(results, site);
@@ -1929,7 +1986,7 @@ async function runDifyAnalysisInBackground(results, site) {
  */
 async function finishCollectionPhase(results, site, label, total) {
   const cfg = await chrome.storage.local.get(["difyWorkflowEnabled"]);
-  const difyScheduled = cfg.difyWorkflowEnabled !== false;
+  const difyScheduled = Boolean(cfg.difyWorkflowEnabled);
   const n = results.length;
   await updateRunProgress({
     status: difyScheduled ? "running" : "done",
@@ -1997,13 +2054,13 @@ async function runDifyWorkflowWithPayload(cfg, payloadObject, targetBrands, uplo
   const apiBase = normalizeDifyApiBase(
     String(cfg.difyBaseUrl || "").trim() || DIFY_DEFAULTS.difyBaseUrl
   );
-  const apiKey = String(cfg.difyApiKey || "").trim() || DIFY_DEFAULTS.difyApiKey;
+  const apiKey = String(cfg.difyApiKey || "").trim();
   const userId =
     String(cfg.difyApiUser || "ai-autochat-extension").trim() || "ai-autochat-extension";
   const brands = String(targetBrands || "").trim();
 
   if (!apiBase || !apiKey || !brands) {
-    const err = "Dify 配置不完整：请填写 API 根地址、API Key 与目标品牌";
+    const err = "Dify 配置不完整：请在设置中填写自己的 API Key、API 根地址，并指定目标品牌。未上传数据。";
     await trace("warn", "background", "Dify", err);
     await chrome.storage.local.set({
       lastDifyRun: {
@@ -2122,14 +2179,14 @@ async function runDifyJsonJob(msg) {
     const apiBase = normalizeDifyApiBase(
       String(cfg.difyBaseUrl || "").trim() || DIFY_DEFAULTS.difyBaseUrl
     );
-    const apiKey = String(cfg.difyApiKey || "").trim() || DIFY_DEFAULTS.difyApiKey;
+    const apiKey = String(cfg.difyApiKey || "").trim();
     const userId =
       String(cfg.difyApiUser || "ai-autochat-extension").trim() || "ai-autochat-extension";
     const brands = String(targetBrands || cfg.difyTargetBrands || "").trim();
 
     if (!apiBase || !apiKey || !brands) {
       const err =
-        "Dify 配置不完整：请在「设置」中填写 API 根地址、API Key，在「运行」中填写 target_brands";
+        "Dify 配置不完整：请在「设置」中填写自己的 API Key、API 根地址，再填写 target_brands。未上传数据。";
       await chrome.storage.local.set({
         lastDifyRun: { ok: false, at: new Date().toISOString(), error: err },
       });
@@ -2504,7 +2561,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const questions = Array.isArray(msg.questions) ? msg.questions : [];
     const platforms = Array.isArray(msg.platforms) ? msg.platforms : [];
     sendResponse({ ok: true, started: true, platforms });
-    void runMultiPlatformQueue(questions, platforms).catch(async (err) => {
+    void runMultiPlatformQueue(questions, platforms, msg.windowId ?? sender.tab?.windowId).catch(async (err) => {
       await trace("error", "background", "runMultiPlatformQueue 未捕获异常", String(err));
       await recordRunError({
         phase: "runMultiPlatformQueue_uncaught",
@@ -2531,7 +2588,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg?.type === "RUN_CHATGPT") {
     const questions = Array.isArray(msg.questions) ? msg.questions : [];
-    runChatGPTQueue(questions)
+    runChatGPTQueue(questions, msg.windowId ?? sender.tab?.windowId)
       .then(sendResponse)
       .catch(async (err) => {
         await trace("error", "background", "runChatGPTQueue 异常", String(err));

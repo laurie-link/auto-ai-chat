@@ -3,8 +3,7 @@
  * 采集成功 + Dify 失败时下载占位 CSV；Dify 成功后由工作流输出同结构完整 CSV。
  */
 export const BRAND_REPORT_CSV_HEADERS = [
-  "#",
-  "User Question",
+  "Query",
   "Date Checked",
   "Platform",
   "Brand Mentioned",
@@ -21,7 +20,7 @@ export const BRAND_REPORT_CSV_HEADERS = [
 
 /** @param {Record<string, unknown> | null | undefined} r */
 export function rowQuestionFromRecord(r) {
-  return String(r?.question ?? r?.query ?? "").trim();
+  return String(r?.question ?? r?.query ?? "");
 }
 
 /** @param {string} iso */
@@ -68,12 +67,11 @@ function csvRow(values) {
 export function buildStubBrandReportCsv(results, defaultSite = "unknown") {
   const rows = Array.isArray(results) ? results : [];
   const lines = [csvRow(BRAND_REPORT_CSV_HEADERS)];
-  rows.forEach((r, i) => {
+  for (const r of rows) {
     const site = String(r?.site ?? defaultSite);
     const capturedAt = String(r?.capturedAt ?? "");
     lines.push(
       csvRow([
-        String(i + 1),
         rowQuestionFromRecord(r),
         isoToUsDate(capturedAt),
         site,
@@ -89,7 +87,7 @@ export function buildStubBrandReportCsv(results, defaultSite = "unknown") {
         capturedAt,
       ])
     );
-  });
+  }
   return `\uFEFF${lines.join("\n")}\n`;
 }
 
@@ -105,8 +103,8 @@ export function parseBrandReportCsvToResults(csvText) {
   const header = rows[0].map((h) => String(h).trim());
   const idx = (name) => header.findIndex((h) => h.toLowerCase() === name.toLowerCase());
 
-  const iQuestion =
-    idx("User Question") >= 0 ? idx("User Question") : idx("Query");
+  // Older packaged versions used "User Question" preceded by an optional serial column.
+  const iQuestion = idx("Query") >= 0 ? idx("Query") : idx("User Question");
   const iAnswer = idx("Assistant Answer");
   const iPlatform = idx("Platform");
   const iCaptured = idx("Captured At");
@@ -114,9 +112,7 @@ export function parseBrandReportCsvToResults(csvText) {
   const iCitations = idx("Citations");
 
   if (iQuestion < 0 || iAnswer < 0) {
-    throw new Error(
-      "CSV 缺少 User Question / Assistant Answer 列，请使用扩展导出的 Brand Visibility CSV"
-    );
+    throw new Error("CSV 缺少 Query（或 User Question）/ Assistant Answer 列，请使用扩展导出的 Brand Visibility CSV");
   }
 
   /** @type {object[]} */

@@ -6,7 +6,9 @@
   const GEMINI_HOST = "gemini.google.com";
 
   function sleep(ms) {
-    return new Promise((r) => setTimeout(r, ms));
+    return new Promise((resolve, reject) => {
+      setTimeout(() => activeQuestion?.cancelled ? reject(new Error("采集已停止")) : resolve(), ms);
+    });
   }
 
   /**
@@ -50,6 +52,7 @@
   }
 
   let questionRunLock = Promise.resolve();
+  let activeQuestion = null;
 
   /**
    * @template T
@@ -350,19 +353,12 @@
     );
   }
 
-  /**
-   * @returns {HTMLElement[]}
-   */
-  function collectAssistantRoots() {
-    const models = /** @type {HTMLElement[]} */ ([...document.querySelectorAll("model-response")]);
-    if (models.length) {
-      return [models[models.length - 1]];
-    }
-    const msgs = /** @type {HTMLElement[]} */ ([...document.querySelectorAll("message-content")]);
-    if (msgs.length) {
-      return [msgs[msgs.length - 1]];
-    }
-    return [];
+  function geminiAnswerNodes() {
+    const primary = [...document.querySelectorAll("model-response")].filter(isVisible);
+    if (primary.length) return primary;
+    return [...document.querySelectorAll("message-content")].filter(
+      (node) => isVisible(node) && !node.closest("user-query, user-query-content, [data-message-author-role=\"user\"]")
+    );
   }
 
   /**
@@ -495,24 +491,6 @@
   }
 
   /**
-   * 等待生成开始，或新回答已出现（避免生成极快时白等 8s）。
-   * @param {number} baselineResponseCount
-   * @param {number} [minStableLen]
-   */
-  async function waitForGenerationOrResponse(baselineResponseCount, minStableLen = 12) {
-    const start = Date.now();
-    while (Date.now() - start < 8000) {
-      if (isGenerating()) return;
-      const nodes = collectAssistantRoots();
-      const last = nodes.length ? /** @type {HTMLElement} */ (nodes[nodes.length - 1]) : null;
-      const text = extractStableAssistantMarkdown(last);
-      const responseCount = document.querySelectorAll("model-response").length;
-      if (responseCount > baselineResponseCount && text.length >= minStableLen) return;
-      await sleep(200);
-    }
-  }
-
-  /**
    * @param {number} [timeoutMs]
    * @returns {Promise<string[]>}
    */
@@ -579,70 +557,25 @@
     return out;
   }
 
-  /**
-   * @param {string} _userQuestion
-   * @param {number} baselineResponseCount
-   */
   async function waitForAnswerStable(_userQuestion, baselineResponseCount = 0) {
-    const root = /** @type {HTMLElement} */ (findConversationRoot());
-    const minStableLen = 12;
-
-    await sleep(400);
-    await waitForGenerationOrResponse(baselineResponseCount, minStableLen);
-    await waitUntil(() => !isGenerating(), 180000, 400);
-    await sleep(300);
-    await waitForGenerationEnd();
-
+    const started = Date.now();
     let lastText = "";
-    let stableTicks = 0;
-
-    for (let i = 0; i < 200; i++) {
-      await sleep(320);
-      const nodes = collectAssistantRoots();
-      const last =
-        nodes.length > 0
-          ? /** @type {HTMLElement} */ (nodes[nodes.length - 1])
-          : null;
-      const responseCount = document.querySelectorAll("model-response").length;
-      const text =
-        extractStableAssistantMarkdown(last) ||
-        extractAssistantMarkdown(last) ||
-        (last?.innerText || "").trim() ||
-        (root.innerText || "").trim();
-
-      if (responseCount <= baselineResponseCount && text.length < minStableLen) {
-        stableTicks = 0;
-        lastText = text;
-        continue;
+    let stableSince = 0;
+    while (Date.now() - started < 180000) {
+      const nodes = geminiAnswerNodes();
+      const last = nodes.length > baselineResponseCount ? nodes.at(-1) : null;
+      const text = extractStableAssistantMarkdown(last);
+      if (!text || isGenerating()) {
+        stableSince = 0;
+      } else if (text !== lastText || !stableSince) {
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= 5000) {
+        return { text: extractAssistantMarkdown(last) || text, element: last };
       }
-
-      if (text.length < minStableLen) {
-        stableTicks = 0;
-        lastText = text;
-        continue;
-      }
-
-      if (isGenerating()) {
-        stableTicks = 0;
-        continue;
-      }
-
-      if (text === lastText) stableTicks += 1;
-      else stableTicks = 0;
       lastText = text;
-
-      if (stableTicks >= 12 && !isGenerating()) {
-        await waitForGenerationEnd();
-        const finalText = extractAssistantMarkdown(last) || text;
-        return { text: finalText, element: last || root };
-      }
+      await sleep(400);
     }
-
-    const nodes = collectAssistantRoots();
-    const last =
-      nodes.length > 0 ? /** @type {HTMLElement} */ (nodes[nodes.length - 1]) : root;
-    const text = extractAssistantMarkdown(last) || (last.innerText || "").trim();
-    return { text, element: last };
+    throw new Error("等待模型回复超时：未确认本轮 Gemini 回复已完成");
   }
 
   /**
@@ -650,6 +583,8 @@
    */
   async function runOneQuestion(opts) {
     return withQuestionLock(async () => {
+      activeQuestion = { cancelled: false };
+      try {
       trace("info", "runOneQuestion 开始", { url: location.href, newChat: opts.newChat });
 
       if (!isGeminiPage()) throw new Error("不在 Gemini 页面");
@@ -673,7 +608,7 @@
         editable: editor.isContentEditable,
       });
 
-      const baselineResponseCount = document.querySelectorAll("model-response").length;
+      const baselineResponseCount = geminiAnswerNodes().length;
 
       await setPromptText(editor, opts.question);
       await sleep(250);
@@ -699,10 +634,18 @@
         citations,
         pageUrl: location.href,
       };
+      } finally {
+        activeQuestion = null;
+      }
     });
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === "AI_AUTOCHAT_CANCEL_QUESTION") {
+      if (activeQuestion) activeQuestion.cancelled = true;
+      sendResponse({ ok: true });
+      return false;
+    }
     if (msg?.type !== "GEMINI_RUN_QUESTION") return false;
 
     trace("info", "收到 GEMINI_RUN_QUESTION", { index: msg.payload?.index });

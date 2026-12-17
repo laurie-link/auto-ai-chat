@@ -6,6 +6,20 @@
   const HOSTS = ["chatgpt.com", "www.chatgpt.com", "chat.openai.com"];
 
   let questionRunLock = Promise.resolve();
+  let activeQuestion = null;
+
+  class ChatGPTStageError extends Error {
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+    }
+  }
+
+  function checkCancelled() {
+    if (activeQuestion?.cancelled) {
+      throw new ChatGPTStageError("CHATGPT_CANCELLED", "采集已停止");
+    }
+  }
 
   /**
    * @template T
@@ -57,25 +71,29 @@
   /**
    * @param {() => Element | null} fn
    */
-  async function waitFor(fn, timeoutMs = 25000, intervalMs = 200) {
+  async function waitFor(fn, timeoutMs, intervalMs, code, message) {
     const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+    do {
+      checkCancelled();
       const el = fn();
       if (el) return el;
+      if (Date.now() - start >= timeoutMs) break;
       await sleep(intervalMs);
-    }
-    throw new Error("等待元素超时");
+    } while (true);
+    throw new ChatGPTStageError(code, message);
   }
 
   /**
-   * @param {() => boolean} fn
+   * @param {() => boolean | Promise<boolean>} fn
    */
   async function waitUntil(fn, timeoutMs = 180000, intervalMs = 300) {
     const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      if (fn()) return;
+    do {
+      checkCancelled();
+      if (await fn()) return;
+      if (Date.now() - start >= timeoutMs) break;
       await sleep(intervalMs);
-    }
+    } while (true);
     throw new Error("等待条件超时");
   }
 
@@ -112,94 +130,64 @@
     return null;
   }
 
-  /**
-   * 新建对话。2026 版 chatgpt.com 已移除全部 data-testid，侧栏导航列表
-   * （`[data-appearance="plain"]` 里的首个按钮）即「新开对话」；文本/语言无关，
-   * 因此用结构定位，data-testid 仅作旧版回退。
-   *
-   * 展开与收起是**两套并存**的元素树，易踩两个坑：
-   * 1. 展开态外层是 `nav[role=navigation]`，收起态是 `nav[aria-label="Show sidebar"]`（无 role）
-   *    —— 不能用 role 限定；收起态按钮只有 36px —— 不能要求宽度。
-   * 2. 文档序里第一个匹配常常是「当前隐藏的那一套」，必须取**第一个可见的**。
-   *
-   * @returns {HTMLElement | null}
-   */
+  const NEW_CHAT_LABELS = new Set([
+    "new chat", "start a new chat", "新聊天", "新对话", "新会话",
+    "新建聊天", "新建对话", "新建会话", "新增聊天", "新增對話", "新增會話",
+  ]);
+
   function findNewChatButton() {
-    const ids = [
-      "create-new-chat-button",
-      "sidebar-new-chat",
-      "new-chat-button",
-    ];
-    for (const id of ids) {
-      const el = document.querySelector(`[data-testid="${id}"]`);
-      if (el instanceof HTMLElement && isVisible(el)) return el;
-    }
-    const named = findNewChatButtonByName();
-    if (named) return named;
-    const navButtons = document.querySelectorAll(
-      '#app-shell-sidebar [data-appearance="plain"] button, [data-appearance="plain"] button'
+    const explicit = lastVisible(
+      '[data-testid="create-new-chat-button"], [data-testid="sidebar-new-chat"], [data-testid="new-chat-button"]'
     );
-    for (const btn of navButtons) {
-      if (btn instanceof HTMLElement && isVisible(btn)) return btn;
-    }
-    /** 更早版本：侧栏会话列表上方第一条「新开对话」常为 ul 首项链到 / */
-    const sidebarFirst = document.querySelector(
-      "aside [role=\"navigation\"] ul > li:first-child a[href=\"/\"], aside nav ul > li:first-child a[href=\"/\"]"
-    );
-    if (sidebarFirst instanceof HTMLElement && isVisible(sidebarFirst)) return sidebarFirst;
-    return null;
-  }
+    if (explicit && !isDisabled(explicit)) return explicit;
 
-  /**
-   * 2026 版 UI 已去掉上面那些 data-testid；窗口变窄（约 <768px）时侧栏整块收起，
-   * 「新聊天」改在页头以一个只有无障碍名字的图标存在 —— `[data-appearance="plain"]`
-   * 那批按钮此时全部藏在 0 宽的侧栏里，一个都不可见，旧逻辑于是找不到按钮。
-   */
-  const NEW_CHAT_LABELS = ["New chat", "新聊天", "新对话", "新会话"];
-
-  function findNewChatButtonByName() {
-    for (const el of document.querySelectorAll("button, a")) {
-      if (!(el instanceof HTMLElement) || !isVisible(el)) continue;
-      const aria = (el.getAttribute("aria-label") || "").trim();
-      if (aria) {
-        if (NEW_CHAT_LABELS.includes(aria)) return el;
-        continue;
+    for (const el of document.querySelectorAll("button, a, [role=\"button\"]")) {
+      if (!isVisible(el) || isDisabled(el)) continue;
+      // Some compact layouts expose only a tooltip/title, others an accessibility label.
+      const names = [el.getAttribute("aria-label"), el.getAttribute("title"), el.textContent];
+      if (names.some((name) => NEW_CHAT_LABELS.has(String(name || "").replace(/\s+/g, " ").trim().toLowerCase()))) {
+        return el;
       }
-      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
-      if (NEW_CHAT_LABELS.includes(text)) return el;
     }
+    // A generic first sidebar button may be Search, Images, or a project: don't click it.
     return null;
   }
 
-  function isFreshChatPage() {
-    try {
-      if (location.pathname !== "/") return false;
-    } catch (_) {
-      return false;
-    }
-    if (countAssistantMessages() > 0) return false;
-    return findPromptEditor() !== null;
+  function emptyHomeEditor() {
+    if (location.pathname !== "/" || countAssistantMessages() > 0 || countUserMessages() > 0) return null;
+    return findPromptEditor();
+  }
+
+  function waitForPromptEditor(findEditor = findPromptEditor) {
+    return waitFor(
+      findEditor, 28000, 200, "CHATGPT_COMPOSER_TIMEOUT",
+      "等待元素超时：找不到 ChatGPT 输入框。请打开已登录的普通聊天首页并保持前台。",
+    );
   }
 
   async function startNewChat() {
-    trace("info", "startNewChat: 查找侧栏新开对话按钮");
-    if (isFreshChatPage()) {
-      trace("info", "startNewChat: 已在新建对话页，跳过点击");
-      await sleep(200);
-      return;
+    trace("info", "startNewChat: 等候首页输入框或新建对话入口");
+    if (location.pathname === "/") {
+      // On the homepage the composer often mounts after the navigation controls.
+      // Keep waiting for it; don't switch permanently to looking for a button.
+      if (countAssistantMessages() === 0 && countUserMessages() === 0) {
+        return waitForPromptEditor(emptyHomeEditor);
+      }
     }
-    const el = await waitFor(() => findNewChatButton(), 22000, 250);
-    trace("info", "startNewChat: 点击", {
-      tag: el.tagName,
-      testid: el.getAttribute("data-testid"),
-      aria: el.getAttribute("aria-label"),
-    });
-    el.click();
-    await sleep(1000);
-    if (isGenerating()) {
-      await waitUntil(() => !isGenerating(), 45000, 300).catch(() => {});
-    }
-    await sleep(300);
+
+    const next = await waitFor(() => {
+      const editor = emptyHomeEditor();
+      if (editor) return { editor };
+      const button = findNewChatButton();
+      return button ? { button } : null;
+    }, 22000, 250, "CHATGPT_NEW_CHAT_TIMEOUT",
+    "等待元素超时：找不到 ChatGPT 新建对话入口。请回到普通聊天首页再试。");
+    if (next.editor) return next.editor;
+
+    trace("info", "startNewChat: 点击已识别的新建对话入口");
+    checkCancelled();
+    next.button.click();
+    return waitForPromptEditor(emptyHomeEditor);
   }
 
   /**
@@ -209,25 +197,6 @@
   function getPromptText(el) {
     if (el instanceof HTMLTextAreaElement) return (el.value || "").trim();
     return (el.innerText || el.textContent || "").trim();
-  }
-
-  /**
-   * @param {HTMLElement} el
-   */
-  async function clearPromptEditor(el) {
-    await setPromptText(el, "");
-    await sleep(120);
-    if (getPromptText(el).length > 0) {
-      el.focus();
-      try {
-        document.execCommand("selectAll", false);
-        document.execCommand("delete", false);
-      } catch (_) {
-        el.textContent = "";
-      }
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
-      await sleep(120);
-    }
   }
 
   async function waitForGenerationEnd(maxMs = 180000) {
@@ -250,12 +219,14 @@
     const byComposer = lastVisible(
       "form[data-chatgpt-composer] [contenteditable=\"true\"][role=\"textbox\"], " +
         "[contenteditable=\"true\"][role=\"textbox\"].ProseMirror, " +
-        "form[data-chatgpt-composer] .ProseMirror[contenteditable=\"true\"]"
+        "form[data-chatgpt-composer] .ProseMirror[contenteditable=\"true\"], " +
+        "form[data-chatgpt-composer] [contenteditable=\"plaintext-only\"], " +
+        "form[data-chatgpt-composer] textarea"
     );
     if (byComposer) return byComposer;
 
     const byId = lastVisible("#prompt-textarea");
-    if (byId) return byId;
+    if (byId && (byId instanceof HTMLTextAreaElement || byId.isContentEditable)) return byId;
 
     const byName = lastVisible('textarea[name="prompt-textarea"]');
     if (byName) return byName;
@@ -302,22 +273,33 @@
     await sleep(80);
 
     if (el instanceof HTMLTextAreaElement) {
-      el.value = "";
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.value = text;
+      // Update the real textarea value before notifying controlled-input listeners.
+      const nativeSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      if (nativeSetter) nativeSetter.call(el, text);
+      else el.value = text;
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return;
     }
 
     if (el.isContentEditable) {
+      let inserted = false;
       try {
-        document.execCommand("selectAll", false);
-        document.execCommand("insertText", false, text);
+        const selection = window.getSelection();
+        if (selection && document.activeElement === el) {
+          const contents = document.createRange();
+          contents.selectNodeContents(el);
+          selection.removeAllRanges();
+          selection.addRange(contents);
+          inserted = document.execCommand("insertText", false, text);
+        }
       } catch (_) {
-        el.textContent = text;
+        /* Fall back to the editor node only, not a document-wide selection. */
       }
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      if (!inserted && getPromptText(el) !== text) {
+        el.textContent = text;
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      }
       return;
     }
 
@@ -327,50 +309,103 @@
     el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text }));
   }
 
-  /**
-   * 发送。2026 版：输入框有内容时，composer 内才渲染一个 `button[type=submit]`
-   * （空输入框时该位置是「Start Voice」，所以不能只靠按钮位置判断）。
-   * 旧版回退 `data-testid="send-button"`。
-   *
-   * @returns {HTMLElement | null}
-   */
-  function findSendButton() {
-    const byTest = lastVisible('[data-testid="send-button"]');
-    if (byTest) return byTest;
+  const COMPOSER_REGION = '[data-chatgpt-composer], [data-testid="composer"], [data-testid="composer-root"], #composer, #prompt-textarea-container';
+  const SEND_NAMES = new Set([
+    "send", "send message", "send prompt", "send question", "send now", "submit", "submit prompt",
+    "发送", "发送消息", "发送讯息", "发送提示", "发送提示词", "发送问题", "提交提示",
+    "傳送", "傳送訊息", "傳送提示", "發送", "發送訊息", "發送提示", "發送提示詞",
+    "送出", "送出訊息", "送出提示",
+  ]);
+  const NOT_A_SEND_ACTION = /\b(?:stop|cancel|voice|dictat\w*|microphone|record\w*|attach\w*|upload\w*)\b|停止|暂停|取消|语音|語音|听写|聽寫|麦克风|麥克風|錄音|录音|附件|上传|上傳/i;
 
-    const form = lastVisible("form[data-chatgpt-composer]");
-    return lastVisible('button[type="submit"]', form || document);
+  function normalizeControlName(value) {
+    return String(value || "").replace(/\s+/g, " ").trim()
+      .replace(/\s*[（(](?:enter|return|↵|回车|回車)[）)]\s*$/i, "")
+      .replace(/[：:。.]$/, "").toLowerCase();
   }
 
-  /**
-   * 是否处于禁用态。发送按钮在文本写入后是**延迟几秒**才 enable 的（React 受控状态），
-   * 所以「找到按钮」和「按钮可点」必须分开判断。
-   *
-   * @param {HTMLElement} el
-   */
+  function readActionNames(control) {
+    const get = (attr) => control.getAttribute(attr);
+    const referenced = (get("aria-labelledby") || "").split(/\s+/).filter(Boolean)
+      .map((id) => document.getElementById?.(id)?.textContent || "").join(" ");
+    return [get("aria-label"), get("title"), get("data-tooltip-content"), referenced, control.textContent]
+      .map(normalizeControlName).filter(Boolean);
+  }
+
+  function findSendButton(editor) {
+    const form = editor.closest("form");
+    const composer = editor.closest(COMPOSER_REGION);
+    const scopes = [...new Set([composer, form].filter(Boolean))];
+    // Some ChatGPT layouts put the composer action in a sibling toolbar, not
+    // inside the form. Try only nearby ancestors; never scan the whole page.
+    let parent = (composer || form || editor).parentElement;
+    for (let i = 0; parent && i < 3 && !parent.matches("main, body, html, [role=main]"); i++) {
+      scopes.push(parent);
+      parent = parent.parentElement;
+    }
+
+    for (const scope of new Set(scopes)) {
+      const candidates = new Set([
+        ...scope.querySelectorAll('[data-testid="send-button"], [data-testid="composer-send-button"], #composer-submit-button'),
+        ...scope.querySelectorAll('[data-testid="send-button"]'),
+        ...scope.querySelectorAll('button[type="submit"]'),
+        ...scope.querySelectorAll('button, [role="button"], input[type="submit"]'),
+      ]);
+      let best = [];
+      let priority = 0;
+      for (const node of candidates) {
+        if (!isVisible(node) || node.closest('[aria-hidden="true"], [inert]')) continue;
+        const associatedForm = node.form || node.closest("form");
+        if (form && associatedForm && associatedForm !== form) continue;
+        const testid = node.getAttribute("data-testid");
+        const names = readActionNames(node);
+        if (NOT_A_SEND_ACTION.test([testid, ...names].join(" "))) continue;
+        const semantic = names.some(name => SEND_NAMES.has(name));
+        let score = 0;
+        let method;
+        if (testid === "send-button" || testid === "composer-send-button") {
+          score = 3;
+          method = "composer-testid";
+        } else if (semantic) {
+          score = 2;
+          method = "composer-label";
+        } else if (form && (associatedForm === form || scope === form) &&
+                   node.getAttribute("type") === "submit") {
+          score = 1;
+          method = "compose-form-submit";
+        }
+        if (!score || score < priority) continue;
+        if (score > priority) {
+          best = [];
+          priority = score;
+        }
+        best.push({ node, method });
+      }
+      if (best.length === 1) return best[0];
+      if (best.length > 1) return null;
+    }
+    return null;
+  }
+
   function isDisabled(el) {
-    return el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true";
+    return el.hasAttribute("disabled") || el.matches(":disabled") ||
+      el.getAttribute("aria-disabled") === "true" || getComputedStyle(el).pointerEvents === "none";
   }
 
-  /**
-   * 在输入框上派发一次真正的回车（composer 的 keydown 处理器认这个）。
-   *
-   * @param {HTMLElement} el
-   */
+  function enterIsDeclared(editor) {
+    return String(editor.getAttribute("aria-keyshortcuts") || "").toLowerCase()
+      .split(/\s+/).includes("enter");
+  }
+
   function pressEnter(el) {
     el.focus();
-    for (const type of ["keydown", "keypress", "keyup"]) {
-      el.dispatchEvent(
-        new KeyboardEvent(type, {
-          key: "Enter",
-          code: "Enter",
-          keyCode: 13,
-          which: 13,
-          bubbles: true,
-          cancelable: true,
-        })
-      );
-    }
+    el.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true,
+    }));
+  }
+
+  function comparableDraft(value) {
+    return String(value || "").replace(/[\s\u00a0]+/g, " ").trim();
   }
 
   /**
@@ -459,19 +494,22 @@
     return assistantMessageNodes().length;
   }
 
+  function countUserMessages() {
+    const legacy = [...document.querySelectorAll('[data-message-author-role="user"]')].filter(isVisible);
+    if (legacy.length) return legacy.length;
+    return [...document.querySelectorAll('[data-markdown-text-style="user-message"]')].filter(isVisible).length;
+  }
+
   /**
    * 将最后一条助手消息滚入视口，避免虚拟列表/懒渲染导致 innerText 偏短。
    * @param {HTMLElement | null} assistantRoot
    */
   async function waitForPageReady() {
-    if (document.readyState !== "complete") {
-      await new Promise((r) => {
-        if (document.readyState === "complete") r();
-        else window.addEventListener("load", () => r(), { once: true });
-      });
-    }
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    await sleep(200);
+    await waitFor(
+      () => document.readyState !== "loading", 10000, 100, "CHATGPT_PAGE_TIMEOUT",
+      "等待元素超时：ChatGPT 页面尚未就绪。",
+    );
+    // DOM readiness is not SPA readiness; the editor wait below checks that separately.
   }
 
   /**
@@ -660,179 +698,151 @@
    * @param {string} _userQuestion
    * @param {number} baselineAssistantCount
    */
-  async function waitForAnswerStable(_userQuestion, baselineAssistantCount = 0) {
-    const root = /** @type {HTMLElement} */ (findConversationRoot());
-
-    await sleep(400);
-    await waitUntil(() => isGenerating(), 8000, 200).catch(() => {});
-    await waitUntil(() => !isGenerating(), 180000, 400);
-    await sleep(500);
-    await waitForGenerationEnd();
-
+  async function waitForAnswerStable(baselineAssistantCount = 0) {
+    const started = Date.now();
     let lastText = "";
-    let stableTicks = 0;
-    const minStableLen = 12;
+    let stableSince = 0;
 
-    for (let i = 0; i < 200; i++) {
-      await sleep(320);
-      const nodes = collectAssistantRoots();
-      const last =
-        nodes.length > 0
-          ? /** @type {HTMLElement} */ (nodes[nodes.length - 1])
-          : null;
-      scrollAssistantIntoView(last);
-      await sleep(120);
-      const assistantCount = countAssistantMessages();
-      const text = extractAssistantMessageText(last);
-
-      // 没出现新的助手消息 = 本轮回复还没落地。此处**不能**退回 `root.innerText`：
-      // 那会把整页文案（含用户自己的提问）当成答案返回，静默产出垃圾。
-      if (assistantCount <= baselineAssistantCount) {
-        stableTicks = 0;
-        lastText = text;
-        continue;
-      }
-
-      if (text.length < minStableLen) {
-        stableTicks = 0;
-        lastText = text;
-        continue;
-      }
-
-      if (isGenerating()) {
-        stableTicks = 0;
-        continue;
-      }
-
-      if (text === lastText) stableTicks += 1;
-      else stableTicks = 0;
-      lastText = text;
-
-      if (stableTicks >= 12 && !isGenerating()) {
-        await waitForGenerationEnd();
+    while (Date.now() - started < 180000) {
+      checkCancelled();
+      const last = collectAssistantRoots().at(-1) ?? null;
+      const text = countAssistantMessages() > baselineAssistantCount
+        ? extractAssistantMessageText(last) : "";
+      if (!text || isGenerating()) {
+        stableSince = 0;
+      } else if (text !== lastText || !stableSince) {
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= 5000) {
         scrollAssistantIntoView(last);
-        await sleep(200);
-        const finalText =
-          extractAssistantMessageText(last) || (last?.innerText || "").trim() || text;
-        return { text: finalText, element: last || root };
+        const finalText = extractAssistantMessageText(last) || text;
+        return { text: finalText, element: last };
       }
+      lastText = text;
+      await sleep(400);
     }
 
-    const nodes = collectAssistantRoots();
-    const last =
-      nodes.length > 0 ? /** @type {HTMLElement} */ (nodes[nodes.length - 1]) : root;
-    if (countAssistantMessages() <= baselineAssistantCount) {
-      throw new Error("等待模型回复超时：未出现新的助手回复");
-    }
-    scrollAssistantIntoView(last);
-    await sleep(250);
-    const text = extractAssistantMessageText(last) || (last.innerText || "").trim();
-    return { text, element: last };
+    throw new ChatGPTStageError("CHATGPT_ANSWER_TIMEOUT", "等待模型回复超时：未确认本轮新回复已完成");
   }
 
   /**
    * @param {{ question: string, newChat: boolean }} opts
    */
-  async function runOneQuestion(opts) {
+  async function runOneQuestion(opts, state) {
     return withQuestionLock(async () => {
-      trace("info", "runOneQuestion 开始", { url: location.href, newChat: opts.newChat });
+      activeQuestion = state;
+      try {
+        trace("info", "runOneQuestion 开始", { newChat: opts.newChat });
+        if (!isChatGPTPage()) throw new Error("不在 ChatGPT 页面");
+        await waitForPageReady();
+        if (isGenerating()) await waitForGenerationEnd();
 
-      if (!isChatGPTPage()) throw new Error("不在 ChatGPT 页面");
+        trace("info", "查找 ChatGPT 输入框");
+        const editor = opts.newChat ? await startNewChat() : await waitForPromptEditor();
+        if (getPromptText(editor).length > 0) {
+          throw new ChatGPTStageError(
+            "CHATGPT_DRAFT_PRESENT",
+            "ChatGPT 输入框已有草稿，未覆盖。请手动打开一个空白聊天后重试。",
+          );
+        }
 
-      await waitForPageReady();
-      if (isGenerating()) await waitForGenerationEnd();
+        const baselineAssistantCount = countAssistantMessages();
+        const baselineUserCount = countUserMessages();
+        checkCancelled();
+        await setPromptText(editor, opts.question);
+        await sleep(250);
+        checkCancelled();
+        if (getPromptText(editor).length === 0) {
+          throw new ChatGPTStageError("CHATGPT_INPUT_NOT_SET", "未能写入 ChatGPT 输入框，未发送问题。");
+        }
 
-      if (opts.newChat) {
-        await startNewChat();
-      }
-
-      trace("info", "查找输入框");
-      const editor = await waitFor(() => findPromptEditor(), 28000, 200);
-      if (getPromptText(editor).length > 0) {
-        await clearPromptEditor(editor);
-      }
-
-      trace("info", "找到输入框", {
-        tag: editor.tagName,
-        id: editor.id,
-        role: editor.getAttribute("role"),
-      });
-
-      const baselineAssistantCount = countAssistantMessages();
-
-      await setPromptText(editor, opts.question);
-      await sleep(250);
-
-      /** 提交是否已生效：生成已开始，或输入框已被清空。 */
-      const committed = () =>
-        Promise.resolve(isGenerating() || getPromptText(editor).length === 0);
-
-      const trySubmit = async (attempt) => {
-        let send = findSendButton();
-        if (!send || isDisabled(send)) {
-          try {
-            send = await waitFor(
-              () => {
-                const b = findSendButton();
-                return b && !isDisabled(b) ? b : null;
-              },
-              20000,
-              200
-            );
-          } catch (_) {
-            send = findSendButton();
+        // The plain send control can mount beside the form. A newly opened
+        // page may briefly show an enabled shell before its UI is ready.
+        const expected = comparableDraft(opts.question);
+        let stableButton = null;
+        let stableSince = 0;
+        let everSawSendControl = false;
+        const readyAction = () => {
+          const nextEditor = findPromptEditor();
+          if (!nextEditor?.isConnected || comparableDraft(getPromptText(nextEditor)) !== expected) {
+            stableButton = null;
+            return null;
           }
-        }
-        if (send && !isDisabled(send)) {
-          trace("info", "点击发送", {
-            testid: send.getAttribute("data-testid"),
-            aria: send.getAttribute("aria-label"),
-            attempt,
-          });
-          send.click();
-        } else {
-          trace("warn", "发送按钮不可用，改用 Enter", {
-            found: Boolean(send),
-            disabled: send ? isDisabled(send) : null,
-            attempt,
-          });
-          pressEnter(editor);
-        }
-        return waitUntil(committed, 15000, 250).then(() => true).catch(() => false);
-      };
-
-      let submitted = await trySubmit(1);
-      if (!submitted) {
-        trace("warn", "消息未提交，重试一次");
-        submitted = await trySubmit(2);
-      }
-      if (!submitted) {
-        throw new Error("消息未发送成功：输入框未清空且未进入生成状态");
-      }
-      trace("info", "消息已提交", { generating: isGenerating() });
-
-      trace("info", "等待模型回复结束");
-      if (opts.submitOnly) {
-        return {
-          submitted: true,
-          baselineAssistantCount,
-          pageUrl: location.href,
+          const found = findSendButton(nextEditor);
+          if (found) everSawSendControl = true;
+          if (!found || isDisabled(found.node)) {
+            stableButton = null;
+            return null;
+          }
+          if (stableButton !== found.node) {
+            stableButton = found.node;
+            stableSince = Date.now();
+          }
+          return Date.now() - stableSince >= 850 ? found : null;
         };
+
+        let send;
+        try {
+          send = await waitFor(readyAction, 14000, 150, "CHATGPT_SEND_NOT_READY",
+            "找不到已就绪的 ChatGPT 发送按钮；问题未自动发送，请检查输入框。");
+        } catch (error) {
+          if (error?.code !== "CHATGPT_SEND_NOT_READY") throw error;
+          const current = findPromptEditor();
+          // A normal accessibility shortcut is a last resort only when the UI
+          // explicitly exposes it, not a way to activate a disabled button.
+          if (everSawSendControl || !current?.isConnected ||
+              comparableDraft(getPromptText(current)) !== expected || !enterIsDeclared(current)) {
+            throw error;
+          }
+          send = { node: current, method: "declared-enter-shortcut" };
+        }
+
+        checkCancelled();
+        const current = findPromptEditor();
+        if (!current?.isConnected || comparableDraft(getPromptText(current)) !== expected) {
+          throw new ChatGPTStageError("CHATGPT_DRAFT_CHANGED", "ChatGPT 输入框内容已变化，未自动发送。");
+        }
+        if (!send.node.isConnected || (send.method !== "declared-enter-shortcut" && isDisabled(send.node))) {
+          throw new ChatGPTStageError("CHATGPT_SEND_NOT_READY", "ChatGPT 发送按钮刚发生变化；未自动发送。");
+        }
+        trace("info", "尝试发送", { method: send.method });
+        if (send.method === "declared-enter-shortcut") pressEnter(send.node);
+        else send.node.click();
+
+        // A DOM remount may clear the editor even if submission did not
+        // happen. Only confirmed conversation activity counts as accepted.
+        // Never issue another click after an ambiguous attempt.
+        const committed = () => isGenerating() ||
+          countAssistantMessages() > baselineAssistantCount ||
+          countUserMessages() > baselineUserCount;
+        try {
+          await waitUntil(committed, 15000, 250);
+        } catch (error) {
+          if (error?.code === "CHATGPT_CANCELLED") throw error;
+          throw new ChatGPTStageError(
+            "CHATGPT_SUBMIT_UNCONFIRMED",
+            "未确认 ChatGPT 已发送。为避免重复提问没有重发，请查看聊天页。",
+          );
+        }
+        trace("info", "消息已提交", { generating: isGenerating() });
+
+        if (opts.submitOnly) return { submitted: true, baselineAssistantCount, pageUrl: location.href };
+
+        trace("info", "等待模型回复结束");
+        const { text, element } = await waitForAnswerStable(baselineAssistantCount);
+        trace("info", "采集完成", { answerLen: text.length });
+        return { answer: text, citations: extractCitationsFrom(element), pageUrl: location.href };
+      } finally {
+        activeQuestion = null;
       }
-
-      const { text, element } = await waitForAnswerStable(opts.question, baselineAssistantCount);
-      trace("info", "采集完成", { answerLen: text.length });
-      const citations = extractCitationsFrom(element || findConversationRoot());
-
-      return {
-        answer: text,
-        citations,
-        pageUrl: location.href,
-      };
     });
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === "AI_AUTOCHAT_CANCEL_QUESTION") {
+      if (activeQuestion) activeQuestion.cancelled = true;
+      sendResponse({ ok: true });
+      return false;
+    }
     if (msg?.type === "CHATGPT_POLL_ANSWER") {
       const baseline = Number(msg.payload?.baselineAssistantCount ?? 0);
       sendResponse(getAnswerSnapshot(baseline));
@@ -854,21 +864,21 @@
           question: String(payload.question || ""),
           newChat: Boolean(payload.newChat),
           submitOnly: Boolean(payload.submitOnly),
-        });
+        }, { cancelled: false });
         sendResponse({ ok: true, ...out });
       } catch (e) {
         const errMsg = e instanceof Error ? e.message : String(e);
         const stack = e instanceof Error ? e.stack : "";
-        trace("error", "runOneQuestion 异常", { message: errMsg, stack });
-        sendResponse({
-          ok: false,
-          error: errMsg,
-        });
+        const errorCode = e instanceof ChatGPTStageError ? e.code : null;
+        if (errorCode !== "CHATGPT_CANCELLED") {
+          trace("error", "runOneQuestion 异常", { message: errMsg, errorCode, stack });
+        }
+        sendResponse({ ok: false, error: errMsg, errorCode });
       }
     })();
 
     return true;
   });
 
-  trace("info", "chatgpt.js 已注入", { url: location.href });
+  trace("info", "chatgpt.js 已注入");
 })();

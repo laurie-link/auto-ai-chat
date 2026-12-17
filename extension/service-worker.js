@@ -10,7 +10,6 @@ import * as XLSX from "../vendor/xlsx.mjs";
 /** 与 popup 中 DIFY_DEFAULTS 保持一致，供未写入 storage 时使用 */
 const DIFY_DEFAULTS = {
   difyBaseUrl: "https://dify.aiexplorerxj.top",
-  difyApiKey: "app-kmyivo1GHp5879hsCU8Yd06V",
 };
 
 const GEMINI_ORIGIN = "https://gemini.google.com";
@@ -1050,7 +1049,7 @@ async function runDifyWorkflowWithPayload(cfg, payloadObject, targetBrands, uplo
   const apiBase = normalizeDifyApiBase(
     String(cfg.difyBaseUrl || "").trim() || DIFY_DEFAULTS.difyBaseUrl
   );
-  const apiKey = String(cfg.difyApiKey || "").trim() || DIFY_DEFAULTS.difyApiKey;
+  const apiKey = String(cfg.difyApiKey || "").trim();
   const userId =
     String(cfg.difyApiUser || "ai-autochat-extension").trim() || "ai-autochat-extension";
   const brands = String(targetBrands || "").trim();
@@ -1143,7 +1142,7 @@ async function runDifyJsonJob(msg) {
     const apiBase = normalizeDifyApiBase(
       String(cfg.difyBaseUrl || "").trim() || DIFY_DEFAULTS.difyBaseUrl
     );
-    const apiKey = String(cfg.difyApiKey || "").trim() || DIFY_DEFAULTS.difyApiKey;
+    const apiKey = String(cfg.difyApiKey || "").trim();
     const userId =
       String(cfg.difyApiUser || "ai-autochat-extension").trim() || "ai-autochat-extension";
     const brands = String(targetBrands || cfg.difyTargetBrands || "").trim();

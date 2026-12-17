@@ -6,6 +6,7 @@
   const HOSTS = ["www.perplexity.ai", "perplexity.ai"];
 
   let questionRunLock = Promise.resolve();
+  let activeQuestion = null;
 
   /**
    * @template T
@@ -19,7 +20,9 @@
   }
 
   function sleep(ms) {
-    return new Promise((r) => setTimeout(r, ms));
+    return new Promise((resolve, reject) => {
+      setTimeout(() => activeQuestion?.cancelled ? reject(new Error("采集已停止")) : resolve(), ms);
+    });
   }
 
   /**
@@ -379,72 +382,25 @@
     };
   }
 
-  /**
-   * @param {string} _userQuestion
-   * @param {number} baselineProseCount
-   */
   async function waitForAnswerStable(_userQuestion, baselineProseCount = 0) {
-    const root = /** @type {HTMLElement} */ (findConversationRoot());
-
-    await sleep(400);
-    await waitUntil(() => isGenerating(), 8000, 200).catch(() => {});
-    await waitUntil(() => !isGenerating(), 180000, 400);
-    await sleep(500);
-    await waitForGenerationEnd();
-
+    const started = Date.now();
     let lastText = "";
-    let stableTicks = 0;
-    const minStableLen = 12;
-
-    for (let i = 0; i < 200; i++) {
-      await sleep(320);
-      const nodes = collectAssistantRoots();
-      const last =
-        nodes.length > 0
-          ? /** @type {HTMLElement} */ (nodes[nodes.length - 1])
-          : null;
-      const rendered = proseCount();
-      const text =
-        extractAssistantMarkdown(last) || (last?.innerText || "").trim() || (root.innerText || "").trim();
-
-      // 本轮答案还没落地。此处**不能**退回上一轮的 `.prose`：同一会话里上一条回答
-      // 又长又稳定，会被当成本轮结果直接上传。
-      if (rendered <= baselineProseCount) {
-        stableTicks = 0;
-        lastText = text;
-        continue;
+    let stableSince = 0;
+    while (Date.now() - started < 180000) {
+      const nodes = visibleProses();
+      const last = nodes.length > baselineProseCount ? nodes.at(-1) : null;
+      const text = extractAssistantMarkdown(last);
+      if (!text || isGenerating()) {
+        stableSince = 0;
+      } else if (text !== lastText || !stableSince) {
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= 5000) {
+        return { text, element: last };
       }
-
-      if (text.length < minStableLen) {
-        stableTicks = 0;
-        lastText = text;
-        continue;
-      }
-
-      if (isGenerating()) {
-        stableTicks = 0;
-        continue;
-      }
-
-      if (text === lastText) stableTicks += 1;
-      else stableTicks = 0;
       lastText = text;
-
-      if (stableTicks >= 12 && !isGenerating()) {
-        await waitForGenerationEnd();
-        const finalText = extractAssistantMarkdown(last) || text;
-        return { text: finalText, element: last || root };
-      }
+      await sleep(400);
     }
-
-    const nodes = collectAssistantRoots();
-    const last =
-      nodes.length > 0 ? /** @type {HTMLElement} */ (nodes[nodes.length - 1]) : root;
-    if (proseCount() <= baselineProseCount) {
-      throw new Error("等待回答超时：未出现新的回答");
-    }
-    const text = extractAssistantMarkdown(last) || (last.innerText || "").trim();
-    return { text, element: last };
+    throw new Error("等待回答超时：未确认本轮 Perplexity 回复已完成");
   }
 
   /**
@@ -463,6 +419,8 @@
 
   async function runOneQuestion(opts) {
     return withQuestionLock(async () => {
+      activeQuestion = { cancelled: false };
+      try {
       trace("info", "runOneQuestion 开始", { url: location.href, newChat: opts.newChat });
 
       if (!isPerplexityPage()) throw new Error("不在 Perplexity 页面");
@@ -519,10 +477,18 @@
         citations,
         pageUrl: location.href,
       };
+      } finally {
+        activeQuestion = null;
+      }
     });
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === "AI_AUTOCHAT_CANCEL_QUESTION") {
+      if (activeQuestion) activeQuestion.cancelled = true;
+      sendResponse({ ok: true });
+      return false;
+    }
     if (msg?.type === "PERPLEXITY_POLL_ANSWER") {
       const baseline = Number(msg.payload?.baselineProseCount ?? 0);
       sendResponse(getAnswerSnapshot(baseline));

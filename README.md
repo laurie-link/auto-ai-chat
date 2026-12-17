@@ -19,7 +19,7 @@ Chrome 浏览器扩展：按预设问题批量访问各 AI 站点，自动开启
 ### 其他注意事项
 
 - 采集中请勿在 `chrome://extensions` **手动重载扩展**，否则内存中的任务会中断（扩展会尽量恢复已落盘的进度并下载部分 CSV）。
-- 首次使用前请先在对应 AI 站点**登录账号**。
+- 首次使用前请先在对应 AI 站点**登录账号**。运行 ChatGPT 时，优先打开普通空白聊天首页；不会选中 Dots、GPT 自定义页或旧聊天标签。要以 **Instant** 测试，请先在该首页手动选 Instant。
 - Dify 工作流需自行部署并导入 DSL，见 [`extension/dify/README.md`](extension/dify/README.md)。
 
 ---
@@ -35,7 +35,7 @@ Chrome 浏览器扩展：按预设问题批量访问各 AI 站点，自动开启
 | 引用链接 | 采集回答中的引用 URL（含 Gemini 行内来源 chip 等） |
 | 侧边栏界面 | 点击扩展图标打开右侧侧边栏，进度写入 storage，关闭后重开可恢复状态 |
 | 停止任务 | 运行中可点「停止」；已采集部分会尝试保存并下载占位 CSV |
-| 超时重试 | 单题等待超时自动刷新页面重试，最多 3 次；仍失败则报错并下载已完成进度 |
+| 超时重试 | 找不到页面、输入框等发送前错误可自动刷新，最多 3 次。ChatGPT 若无法确认是否已经发送，或已发送但未完成回复，不自动重发；失败仍会保留已完成进度。 |
 | 进度落盘 | 每完成一题写入本地 storage，扩展意外中断后可恢复部分结果 |
 | Dify 品牌分析 | 采集完成后可选自动上传 JSON 至 Dify，输出带 LLM 分析列的 CSV |
 | 占位 CSV | Dify 失败时自动下载同表头 CSV（LLM 列为空） |
@@ -77,7 +77,7 @@ Chrome 浏览器扩展：按预设问题批量访问各 AI 站点，自动开启
 
 **设置** 页：
 
-- **API 根地址**、**API Key**、**API user**：Dify 工作流 API 配置。
+- **API 根地址**、**API Key**、**API user**：Dify 工作流 API 配置。扩展不内置 API Key；请填入自己的工作流 API Key，再启用自动上传。新安装默认只做本地采集并下载 CSV，升级不会覆盖已保存的 Key。
 
 Dify 导入与 API 契约见 [`extension/dify/README.md`](extension/dify/README.md)。推荐使用 `brand-visibility-workflow-llm.yml`。
 
@@ -138,6 +138,10 @@ AI-autochat/
 - **Service Worker 控制台**：`chrome://extensions` → 本扩展 → 「Service Worker」链接。
 - 修改代码后需在扩展管理页**重新加载扩展**；采集中重载会中断任务。
 - Dify 单次工作流建议不超过 29 条；扩展会自动分批上传。
+- 从其他网站启动 ChatGPT 时，扩展会在侧栏所在窗口打开新聊天，不动其它窗口的现有对话。发送控件未就绪时保留问题；如果点击后不能确认送出，不会自动重发。
+- ChatGPT 报错时，截取日志中的阶段提示即可；不需要提供整份日志、Cookie 或 Dify API Key。
+- 回归测试（仓库根目录，需 Node.js 22 或以上）：`node --test tests/*.test.mjs`。
+- 浏览器检查：机器安装了 Playwright 与 Chromium 后，在仓库根目录运行 `SMOKE_SCOPE=full node tests/browser-smoke.mjs`。可用 `PLAYWRIGHT_MODULE` 和 `CHROMIUM_EXECUTABLE` 指定已有安装，用 `EXTENSION_VARIANT=extension` 检查发包目录。测试使用新浏览器配置、合成站点和本地假 Dify，不访问真实账号。
 
 ---
 

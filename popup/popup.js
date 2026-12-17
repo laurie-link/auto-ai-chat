@@ -2,22 +2,9 @@ const $ = (id) => document.getElementById(id);
 
 const DIFY_DEFAULTS = {
   difyBaseUrl: "https://dify.aiexplorerxj.top",
-  difyApiKey: "app-kmyivo1GHp5879hsCU8Yd06V",
   difyApiUser: "ai-autochat-extension",
 };
-
-/** 与 lib/dify-settings.js 保持一致；递增会强制覆盖 storage 中的 API Key */
-const DIFY_API_KEY_REVISION = 3;
-
-async function migrateBundledDifyApiKey() {
-  const data = await chrome.storage.local.get(["difyApiKeyRevision"]);
-  const rev = Number(data.difyApiKeyRevision) || 0;
-  if (rev >= DIFY_API_KEY_REVISION) return;
-  await chrome.storage.local.set({
-    difyApiKey: DIFY_DEFAULTS.difyApiKey,
-    difyApiKeyRevision: DIFY_API_KEY_REVISION,
-  });
-}
+let difySettingsLoaded = false;
 
 function parseQuestions(raw) {
   return raw
@@ -64,7 +51,12 @@ function applyRunProgress(runProgress) {
 function updateJobUi(running) {
   setRunButtonsDisabled(running);
   const stop = $("stopJob");
-  if (stop instanceof HTMLButtonElement) stop.hidden = !running;
+  if (stop instanceof HTMLButtonElement) {
+    // A completed stop must not keep the control disabled for the next run
+    // while the previous request's status polling is still unwinding.
+    if (!running || stop.hidden) stop.disabled = false;
+    stop.hidden = !running;
+  }
   const upload = $("uploadStubCsv");
   if (upload instanceof HTMLButtonElement) upload.disabled = running;
 }
@@ -167,7 +159,6 @@ function setRunButtonsDisabled(disabled) {
 }
 
 async function loadDifySettings() {
-  await migrateBundledDifyApiKey();
   const data = await chrome.storage.local.get([
     "difyBaseUrl",
     "difyApiKey",
@@ -184,10 +175,7 @@ async function loadDifySettings() {
   }
   const key = $("difyApiKey");
   if (key instanceof HTMLInputElement) {
-    key.value =
-      typeof data.difyApiKey === "string" && data.difyApiKey.trim()
-        ? data.difyApiKey
-        : DIFY_DEFAULTS.difyApiKey;
+    key.value = typeof data.difyApiKey === "string" ? data.difyApiKey : "";
   }
   const user = $("difyApiUser");
   if (user instanceof HTMLInputElement) {
@@ -202,32 +190,39 @@ async function loadDifySettings() {
   }
   const enabled = $("difyWorkflowEnabled");
   if (enabled instanceof HTMLInputElement) {
-    enabled.checked = data.difyWorkflowEnabled !== false;
+    enabled.checked = data.difyWorkflowEnabled === true;
   }
+  difySettingsLoaded = true;
 }
 
-function persistDifySettings() {
+async function persistDifySettings(editKey = false) {
+  if (!difySettingsLoaded) return false;
   const baseEl = $("difyBaseUrl");
   const keyEl = $("difyApiKey");
   const userEl = $("difyApiUser");
   const brandsEl = $("difyTargetBrands");
   const enabledEl = $("difyWorkflowEnabled");
-  chrome.storage.local.set({
-    difyWorkflowEnabled: enabledEl instanceof HTMLInputElement ? enabledEl.checked : true,
+  const next = {
+    difyWorkflowEnabled: enabledEl instanceof HTMLInputElement && enabledEl.checked,
     difyBaseUrl:
       baseEl instanceof HTMLInputElement && String(baseEl.value || "").trim()
         ? String(baseEl.value).trim()
         : DIFY_DEFAULTS.difyBaseUrl,
-    difyApiKey:
-      keyEl instanceof HTMLInputElement && String(keyEl.value || "").trim()
-        ? String(keyEl.value).trim()
-        : DIFY_DEFAULTS.difyApiKey,
     difyApiUser:
       userEl instanceof HTMLInputElement && String(userEl.value || "").trim()
         ? String(userEl.value).trim()
         : DIFY_DEFAULTS.difyApiUser,
     difyTargetBrands: brandsEl instanceof HTMLInputElement ? String(brandsEl.value || "").trim() : "",
-  });
+  };
+  // Only a direct edit of the API key field may change the stored credential.
+  if (editKey && keyEl instanceof HTMLInputElement) next.difyApiKey = keyEl.value.trim();
+  try {
+    await chrome.storage.local.set(next);
+    return true;
+  } catch (_) {
+    setStatus("无法保存 Dify 设置，请刷新侧边栏后重试。", true);
+    return false;
+  }
 }
 
 /** @returns {string} */
@@ -236,42 +231,27 @@ function targetBrandsValue() {
   return el instanceof HTMLInputElement ? String(el.value || "").trim() : "";
 }
 
-/** 「自动上传 Dify」开启却未填 target_brands 时，后台会跳过 Dify 并下回 LLM 列为空的占位表格。
- * @returns {string|null} 拦截原因；null 表示可以运行
- */
-function difyConfigBlockReason() {
-  const enabledEl = $("difyWorkflowEnabled");
-  if (enabledEl instanceof HTMLInputElement && !enabledEl.checked) return null;
-  if (targetBrandsValue()) return null;
-  return "未填写 target_brands（目标品牌）：Dify 会跳过分析，只下回 LLM 列为空的占位表格。请先填上要统计的品牌再运行。";
-}
+function ensureDifyReady(requireDify = false) {
+  if (!difySettingsLoaded) {
+    setStatus("设置正在读取；如果一直无法读取，请刷新侧边栏。", true);
+    return false;
+  }
+  if (!requireDify && !$("difyWorkflowEnabled")?.checked) return true;
 
-/** 运行前校验；不通过时提示、聚焦缺失字段并拒绝启动。
- * @returns {boolean}
- */
-function ensureDifyReady() {
-  const reason = difyConfigBlockReason();
-  if (!reason) return true;
-  setStatus(reason, true);
-  popupTrace("运行被拒绝：target_brands 为空");
-  focusTargetBrandsInput();
-  return false;
-}
-
-/** 补跑 Dify 与是否勾选「自动上传」无关，target_brands 必须非空。
- * @returns {boolean}
- */
-function ensureTargetBrands() {
-  if (targetBrandsValue()) return true;
-  setStatus("未填写 target_brands（目标品牌），无法补跑 Dify。请先填上要统计的品牌。", true);
-  popupTrace("补跑被拒绝：target_brands 为空");
-  focusTargetBrandsInput();
-  return false;
-}
-
-function focusTargetBrandsInput() {
-  const brandsEl = $("difyTargetBrands");
-  if (brandsEl instanceof HTMLInputElement) brandsEl.focus();
+  const key = $("difyApiKey");
+  if (!String(key?.value || "").trim()) {
+    setActiveTab("settings");
+    setStatus("请在「设置」填入你自己的 Dify API Key。只做本地采集时，可以关闭自动上传 Dify。", true);
+    key?.focus();
+    return false;
+  }
+  if (!targetBrandsValue()) {
+    setActiveTab("run");
+    setStatus("请填写 target_brands（目标品牌），再执行 Dify 分析。", true);
+    $("difyTargetBrands")?.focus();
+    return false;
+  }
+  return true;
 }
 
 function popupTrace(message, detail) {
@@ -341,6 +321,15 @@ async function waitForBackgroundJobIdle(maxMs = 600000) {
   }
 }
 
+async function getRunWindowId() {
+  try {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return Number.isInteger(active?.windowId) ? active.windowId : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
 async function runMultiSelected() {
   const raw = $("questions").value;
   const questions = parseQuestions(raw);
@@ -357,13 +346,12 @@ async function runMultiSelected() {
     return;
   }
 
-  if (!ensureDifyReady()) return;
+  if (!ensureDifyReady() || !(await persistDifySettings())) return;
 
   setRunButtonsDisabled(true);
   updateJobUi(true);
   setStatus("已提交多平台任务…");
   chrome.storage.local.set({ lastQuestions: raw }).catch(() => {});
-  persistDifySettings();
   persistPlatformSelection();
   popupTrace("多平台运行", { platforms, count: questions.length });
 
@@ -380,6 +368,7 @@ async function runMultiSelected() {
       type: "RUN_MULTI",
       questions,
       platforms,
+      windowId: await getRunWindowId(),
     });
 
     if (res === undefined) {
@@ -438,13 +427,12 @@ async function runQueue(runtimeType, runningMsg, okLabel) {
     return;
   }
 
-  if (!ensureDifyReady()) return;
+  if (!ensureDifyReady() || !(await persistDifySettings())) return;
 
   setRunButtonsDisabled(true);
   updateJobUi(true);
   setStatus("已提交，正在启动后台任务…");
   chrome.storage.local.set({ lastQuestions: raw }).catch(() => {});
-  persistDifySettings();
   popupTrace(`点击运行`, { type: runtimeType, count: questions.length });
 
   /** 采集结束后若勾选「自动跑 Dify」，后台会置 difyWorkflowRunInProgress；轮询以切换状态文案 */
@@ -463,6 +451,7 @@ async function runQueue(runtimeType, runningMsg, okLabel) {
     const res = await chrome.runtime.sendMessage({
       type: runtimeType,
       questions,
+      ...(runtimeType === "RUN_CHATGPT" ? { windowId: await getRunWindowId() } : {}),
     });
 
     if (res === undefined) {
@@ -517,8 +506,7 @@ async function runQueue(runtimeType, runningMsg, okLabel) {
  * @param {{ csvText?: string }} [extra]
  */
 async function runDifySupplementJob(extra = {}) {
-  persistDifySettings();
-  if (!ensureTargetBrands()) return;
+  if (!ensureDifyReady(true) || !(await persistDifySettings())) return;
   const targetBrands = targetBrandsValue();
 
   setRunButtonsDisabled(true);
@@ -550,8 +538,7 @@ async function runDifySupplementJob(extra = {}) {
 }
 
 $("uploadStubCsv")?.addEventListener("click", () => {
-  persistDifySettings();
-  if (!ensureTargetBrands()) return;
+  if (!ensureDifyReady(true)) return;
   $("stubCsvFile")?.click();
 });
 
@@ -731,14 +718,14 @@ for (const id of difyIds) {
   const node = $(id);
   if (!node) continue;
   node.addEventListener("change", () => {
-    persistDifySettings();
+    void persistDifySettings(id === "difyApiKey");
     popupTrace("已更新 Dify 设置", { id });
   });
-  node.addEventListener("blur", () => persistDifySettings());
+  node.addEventListener("blur", () => { void persistDifySettings(id === "difyApiKey"); });
 }
 
 $("difyWorkflowEnabled")?.addEventListener("change", () => {
-  persistDifySettings();
+  void persistDifySettings();
   popupTrace("已更新 Dify 设置", { id: "difyWorkflowEnabled" });
 });
 
